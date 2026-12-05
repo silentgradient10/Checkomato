@@ -1,5 +1,6 @@
 import io
 import os
+import re
 from datetime import datetime, timezone
 import chess.pgn
 import requests
@@ -407,6 +408,361 @@ def get_time_control_stats(username: str, limit: int = 20) -> dict:
         "games_analyzed": len(games),
         "by_time_control": by_time_class,
         "by_color": by_color,
+    }
+
+
+@mcp.tool()
+def search_games(
+    username: str,
+    color: str | None = None,
+    result: str | None = None,
+    opening: str | None = None,
+    time_class: str | None = None,
+    limit: int = 20,
+) -> list[dict]:
+    """Filter recent Chess.com games by color ('white'/'black'), result ('win'/'loss'/'draw'), opening, or time_class."""
+    games = get_latest_games(username, limit=limit)
+    target = username.lower()
+    draw_results = {"agreed", "repetition", "stalemate", "insufficient", "50move", "timevsinsufficient"}
+    matches = []
+
+    for g in games:
+        white_info = g.get("white", {})
+        black_info = g.get("black", {})
+        is_white = white_info.get("username", "").lower() == target
+        player_color = "white" if is_white else "black"
+
+        if color and player_color != color.lower():
+            continue
+        if time_class and g.get("time_class", "").lower() != time_class.lower():
+            continue
+
+        raw_result = (white_info if is_white else black_info).get("result", "")
+        norm_result = "win" if raw_result == "win" else ("draw" if raw_result in draw_results else "loss")
+        if result and norm_result != result.lower():
+            continue
+
+        pgn = g.get("pgn", "")
+        game = chess.pgn.read_game(io.StringIO(pgn)) if pgn else None
+        headers = game.headers if game else {}
+        opening_name = headers.get("Opening") or headers.get("ECOUrl", "").rstrip("/").split("/")[-1].replace("-", " ") or headers.get("ECO", "")
+        if opening and opening.lower() not in opening_name.lower():
+            continue
+
+        matches.append({
+            "end_time": g["end_time"],
+            "url": g["url"],
+            "time_class": g["time_class"],
+            "color": player_color,
+            "result": norm_result,
+            "raw_result": raw_result,
+            "opening": opening_name,
+            "pgn": pgn,
+        })
+
+    return matches
+
+
+@mcp.tool()
+def get_rating_progression(username: str, limit: int = 30) -> dict:
+    """Track rating progression, peak/low ratings, and streaks per time control."""
+    games = get_latest_games(username, limit=limit)
+    target = username.lower()
+    by_tc: dict[str, list[dict]] = {}
+
+    for g in reversed(games):
+        tc = g.get("time_class", "unknown")
+        white_info = g.get("white", {})
+        black_info = g.get("black", {})
+        is_white = white_info.get("username", "").lower() == target
+        info = white_info if is_white else black_info
+        rating = info.get("rating")
+        if rating is None:
+            continue
+        by_tc.setdefault(tc, []).append({
+            "end_time": g["end_time"],
+            "rating": rating,
+            "result": info.get("result", ""),
+        })
+
+    summary = {}
+    for tc, entries in by_tc.items():
+        ratings = [e["rating"] for e in entries]
+        summary[tc] = {
+            "games": len(entries),
+            "start_rating": ratings[0],
+            "current_rating": ratings[-1],
+            "net_change": ratings[-1] - ratings[0],
+            "peak_rating": max(ratings),
+            "low_rating": min(ratings),
+            "history": entries,
+        }
+
+    return {"username": username, "games_analyzed": len(games), "by_time_control": summary}
+
+
+@mcp.tool()
+def get_time_management_stats(username: str, limit: int = 20) -> dict:
+    """Parse [%clk ...] timestamps from PGNs to analyze time usage and flag/time-trouble losses."""
+    games = get_latest_games(username, limit=limit)
+    target = username.lower()
+    clk_re = re.compile(r"\[%clk\s+(\d+):(\d+):(\d+(?:\.\d+)?)\]")
+
+    timeout_losses = 0
+    games_with_clocks = 0
+    low_clock_games = 0
+    total_final_clock_sec = 0.0
+
+    for g in games:
+        pgn = g.get("pgn", "")
+        if not pgn:
+            continue
+        white_info = g.get("white", {})
+        black_info = g.get("black", {})
+        is_white = white_info.get("username", "").lower() == target
+        raw_result = (white_info if is_white else black_info).get("result", "")
+        if raw_result == "timeout":
+            timeout_losses += 1
+
+        game = chess.pgn.read_game(io.StringIO(pgn))
+        if not game:
+            continue
+
+        player_color = chess.WHITE if is_white else chess.BLACK
+        node = game
+        player_clocks = []
+        while node.variations:
+            next_node = node.variation(0)
+            if node.turn() == player_color:
+                m = clk_re.search(next_node.comment or "")
+                if m:
+                    secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                    player_clocks.append(secs)
+            node = next_node
+
+        if player_clocks:
+            games_with_clocks += 1
+            final_clk = player_clocks[-1]
+            total_final_clock_sec += final_clk
+            if final_clk <= 15.0:
+                low_clock_games += 1
+
+    avg_final = round(total_final_clock_sec / games_with_clocks, 1) if games_with_clocks else None
+    return {
+        "username": username,
+        "games_analyzed": len(games),
+        "games_with_clock_data": games_with_clocks,
+        "timeout_losses": timeout_losses,
+        "games_ending_under_15s": low_clock_games,
+        "avg_final_clock_seconds": avg_final,
+    }
+
+
+@mcp.tool()
+def get_accuracy_summary(username: str, limit: int = 20) -> dict:
+    """Summarize Chess.com accuracy scores (when available) by color and time control."""
+    archives_resp = get_player_game_archives(username)
+    archives = archives_resp.json.get("archives", [])
+    target = username.lower()
+
+    white_accs, black_accs = [], []
+    by_tc: dict[str, list[float]] = {}
+    scanned = 0
+
+    for archive_url in reversed(archives):
+        parts = archive_url.rstrip("/").split("/")
+        year, month = parts[-2], parts[-1]
+        month_games = get_player_games_by_month(username, year=year, month=month).json.get("games", [])
+        for g in reversed(month_games):
+            scanned += 1
+            accs = g.get("accuracies")
+            if accs:
+                is_white = g["white"].get("username", "").lower() == target
+                acc = accs.get("white" if is_white else "black")
+                if acc is not None:
+                    (white_accs if is_white else black_accs).append(acc)
+                    by_tc.setdefault(g.get("time_class", "unknown"), []).append(acc)
+            if scanned >= limit:
+                break
+        if scanned >= limit:
+            break
+
+    def _avg(vals: list[float]) -> float | None:
+        return round(sum(vals) / len(vals), 2) if vals else None
+
+    return {
+        "username": username,
+        "games_scanned": scanned,
+        "games_with_accuracy": len(white_accs) + len(black_accs),
+        "avg_accuracy_white": _avg(white_accs),
+        "avg_accuracy_black": _avg(black_accs),
+        "avg_by_time_control": {tc: _avg(vals) for tc, vals in by_tc.items()},
+    }
+
+
+@mcp.tool()
+def find_critical_moments(
+    pgn: str,
+    depth: int = 10,
+    max_moves: int = 60,
+    min_swing_cp: float = 100.0,
+) -> dict:
+    """Scan both sides' moves in a PGN to find the biggest evaluation swings (turning points)."""
+    game = chess.pgn.read_game(io.StringIO(pgn))
+    if game is None:
+        return {"error": "Could not parse PGN"}
+
+    board = game.board()
+    prev_cp = None
+    moments = []
+    plies = 0
+
+    for move in game.mainline_moves():
+        if plies >= max_moves:
+            break
+        mover = "white" if board.turn == chess.WHITE else "black"
+        move_number = board.fullmove_number
+        san = board.san(move)
+        board.push(move)
+        eval_data = _query_stockfish(board.fen(), depth=depth)
+        cp_white = _eval_to_cp(eval_data, perspective_white=True)
+
+        if cp_white is not None and prev_cp is not None:
+            swing = cp_white - prev_cp
+            if abs(swing) >= min_swing_cp:
+                moments.append({
+                    "move_number": move_number,
+                    "side": mover,
+                    "move": san,
+                    "eval_before_white_cp": round(prev_cp, 1),
+                    "eval_after_white_cp": round(cp_white, 1),
+                    "swing_white_cp": round(swing, 1),
+                })
+        if cp_white is not None:
+            prev_cp = cp_white
+        plies += 1
+
+    moments.sort(key=lambda m: abs(m["swing_white_cp"]), reverse=True)
+    return {"plies_analyzed": plies, "critical_moments": moments}
+
+
+@mcp.tool()
+def find_missed_mates(
+    pgn: str,
+    player_username: str,
+    depth: int = 10,
+    max_moves: int = 50,
+) -> dict:
+    """Flag positions where Stockfish found a forced mate that the player missed."""
+    game = chess.pgn.read_game(io.StringIO(pgn))
+    if game is None:
+        return {"error": "Could not parse PGN"}
+
+    white_name = game.headers.get("White", "").lower()
+    black_name = game.headers.get("Black", "").lower()
+    target = player_username.lower()
+
+    if target == white_name:
+        player_color = chess.WHITE
+    elif target == black_name:
+        player_color = chess.BLACK
+    else:
+        return {"error": f"Player '{player_username}' not found in PGN headers ({white_name} vs {black_name})"}
+
+    board = game.board()
+    missed = []
+    analyzed = 0
+
+    for move in game.mainline_moves():
+        if analyzed >= max_moves:
+            break
+        if board.turn == player_color:
+            move_number = board.fullmove_number
+            played_san = board.san(move)
+            eval_before = _query_stockfish(board.fen(), depth=depth)
+            board.push(move)
+            eval_after = _query_stockfish(board.fen(), depth=depth)
+
+            mate_before = eval_before.get("mate")
+            is_winning_mate = (mate_before is not None) and (
+                (player_color == chess.WHITE and mate_before > 0)
+                or (player_color == chess.BLACK and mate_before < 0)
+            )
+            if is_winning_mate and eval_after.get("mate") is None:
+                missed.append({
+                    "move_number": move_number,
+                    "played_move": played_san,
+                    "mate_in": abs(mate_before),
+                    "best_move": eval_before.get("bestmove", ""),
+                    "continuation": eval_before.get("continuation", ""),
+                })
+            analyzed += 1
+        else:
+            board.push(move)
+
+    return {"player": player_username, "missed_mates_count": len(missed), "missed_mates": missed}
+
+
+@mcp.tool()
+def analyze_endgame_conversion(
+    pgn: str,
+    player_username: str,
+    depth: int = 10,
+    start_move: int = 30,
+    max_moves: int = 30,
+) -> dict:
+    """Analyze endgame moves (from start_move onward) to check advantage conversion and mistakes."""
+    game = chess.pgn.read_game(io.StringIO(pgn))
+    if game is None:
+        return {"error": "Could not parse PGN"}
+
+    white_name = game.headers.get("White", "").lower()
+    black_name = game.headers.get("Black", "").lower()
+    target = player_username.lower()
+
+    if target == white_name:
+        player_color = chess.WHITE
+    elif target == black_name:
+        player_color = chess.BLACK
+    else:
+        return {"error": f"Player '{player_username}' not found in PGN headers ({white_name} vs {black_name})"}
+
+    board = game.board()
+    mistakes = []
+    analyzed = 0
+
+    for move in game.mainline_moves():
+        if analyzed >= max_moves:
+            break
+        if board.fullmove_number >= start_move and board.turn == player_color:
+            move_number = board.fullmove_number
+            played_san = board.san(move)
+            eval_before = _query_stockfish(board.fen(), depth=depth)
+            board.push(move)
+            eval_after = _query_stockfish(board.fen(), depth=depth)
+
+            cp_before = _eval_to_cp(eval_before, player_color == chess.WHITE)
+            cp_after = _eval_to_cp(eval_after, player_color == chess.WHITE)
+            if cp_before is not None and cp_after is not None:
+                cp_loss = max(0.0, cp_before - cp_after)
+                severity = _classify_mistake(cp_loss)
+                if severity:
+                    mistakes.append({
+                        "move_number": move_number,
+                        "played_move": played_san,
+                        "best_move": eval_before.get("bestmove", ""),
+                        "cp_loss": round(cp_loss, 1),
+                        "severity": severity,
+                    })
+            analyzed += 1
+        else:
+            board.push(move)
+
+    return {
+        "player": player_username,
+        "endgame_moves_analyzed": analyzed,
+        "endgame_mistakes_count": len(mistakes),
+        "endgame_mistakes": mistakes,
     }
 
 

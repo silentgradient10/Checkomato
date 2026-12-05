@@ -15,13 +15,16 @@ mcp = MCPServer("checkomato")
 
 def _query_stockfish(fen: str, depth: int = 10) -> dict:
     """Query Stockfish Online API for a given FEN and depth."""
-    response = requests.get(
-        STOCKFISH_API_URL,
-        params={"fen": fen, "depth": depth},
-        timeout=30,
-    )
-    response.raise_for_status()
-    return response.json()
+    try:
+        response = requests.get(
+            STOCKFISH_API_URL,
+            params={"fen": fen, "depth": depth},
+            timeout=30,
+        )
+        response.raise_for_status()
+        return response.json()
+    except (requests.RequestException, ValueError) as exc:
+        return {"success": False, "error": str(exc)}
 
 
 def _eval_to_cp(analysis: dict, perspective_white: bool) -> float | None:

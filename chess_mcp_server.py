@@ -212,6 +212,204 @@ def analyze_player_habits(username: str, limit: int = 5, depth: int = 10) -> dic
     }
 
 
+@mcp.tool()
+def compare_moves(fen: str, moves: list[str], depth: int = 12) -> dict:
+    """Compare candidate moves (SAN or UCI) from a FEN position using Stockfish."""
+    try:
+        board = chess.Board(fen)
+    except ValueError as exc:
+        return {"error": f"Invalid FEN: {exc}"}
+
+    perspective_white = board.turn == chess.WHITE
+    results = []
+
+    for move_str in moves:
+        test_board = board.copy()
+        try:
+            try:
+                move = test_board.parse_san(move_str)
+            except ValueError:
+                move = test_board.parse_uci(move_str)
+        except ValueError:
+            results.append({"move": move_str, "error": "Illegal or unparseable move"})
+            continue
+
+        san = test_board.san(move)
+        test_board.push(move)
+        eval_after = _query_stockfish(test_board.fen(), depth=depth)
+        cp = _eval_to_cp(eval_after, perspective_white)
+        results.append({
+            "move": san,
+            "uci": move.uci(),
+            "cp_from_mover_perspective": round(cp, 1) if cp is not None else None,
+            "evaluation": eval_after.get("evaluation"),
+            "mate": eval_after.get("mate"),
+            "best_reply": eval_after.get("bestmove", ""),
+        })
+
+    valid = [r for r in results if r.get("cp_from_mover_perspective") is not None]
+    invalid = [r for r in results if r.get("cp_from_mover_perspective") is None]
+    valid.sort(key=lambda r: r["cp_from_mover_perspective"], reverse=True)
+
+    return {
+        "fen": fen,
+        "turn": "white" if perspective_white else "black",
+        "ranked_moves": valid + invalid,
+    }
+
+
+@mcp.tool()
+def suggest_move_improvements(
+    pgn: str,
+    player_username: str,
+    min_cp_loss: float = 50.0,
+    depth: int = 10,
+    max_moves: int = 40,
+) -> dict:
+    """Show moves a player could have improved, with the best move and engine continuation."""
+    game = chess.pgn.read_game(io.StringIO(pgn))
+    if game is None:
+        return {"error": "Could not parse PGN"}
+
+    white_name = game.headers.get("White", "").lower()
+    black_name = game.headers.get("Black", "").lower()
+    target = player_username.lower()
+
+    if target == white_name:
+        player_color = chess.WHITE
+    elif target == black_name:
+        player_color = chess.BLACK
+    else:
+        return {"error": f"Player '{player_username}' not found in PGN headers ({white_name} vs {black_name})"}
+
+    board = game.board()
+    improvements = []
+    analyzed_moves = 0
+
+    for move in game.mainline_moves():
+        if analyzed_moves >= max_moves:
+            break
+
+        if board.turn == player_color:
+            move_number = board.fullmove_number
+            fen_before = board.fen()
+            played_san = board.san(move)
+            board.push(move)
+            fen_after = board.fen()
+
+            eval_before = _query_stockfish(fen_before, depth=depth)
+            eval_after = _query_stockfish(fen_after, depth=depth)
+            cp_before = _eval_to_cp(eval_before, player_color == chess.WHITE)
+            cp_after = _eval_to_cp(eval_after, player_color == chess.WHITE)
+
+            if cp_before is not None and cp_after is not None:
+                cp_loss = max(0.0, cp_before - cp_after)
+                if cp_loss >= min_cp_loss:
+                    improvements.append({
+                        "move_number": move_number,
+                        "phase": _game_phase(move_number),
+                        "played_move": played_san,
+                        "best_move": eval_before.get("bestmove", ""),
+                        "continuation": eval_before.get("continuation", ""),
+                        "cp_loss": round(cp_loss, 1),
+                        "severity": _classify_mistake(cp_loss),
+                    })
+            analyzed_moves += 1
+        else:
+            board.push(move)
+
+    improvements.sort(key=lambda x: x["cp_loss"], reverse=True)
+    return {
+        "player": player_username,
+        "color": "white" if player_color == chess.WHITE else "black",
+        "analyzed_moves": analyzed_moves,
+        "improvable_moves_count": len(improvements),
+        "improvements": improvements,
+    }
+
+
+@mcp.tool()
+def get_opening_stats(username: str, limit: int = 20) -> dict:
+    """Summarize a player's most-played openings and win/draw/loss record."""
+    games = get_latest_games(username, limit=limit)
+    target = username.lower()
+    openings: dict[str, dict] = {}
+
+    for g in games:
+        pgn = g.get("pgn", "")
+        game = chess.pgn.read_game(io.StringIO(pgn)) if pgn else None
+        headers = game.headers if game else {}
+        eco = headers.get("ECO", "Unknown")
+        opening_name = headers.get("Opening") or headers.get("ECOUrl", "").rstrip("/").split("/")[-1].replace("-", " ") or eco
+
+        white_info = g.get("white", {})
+        black_info = g.get("black", {})
+        is_white = white_info.get("username", "").lower() == target
+        player_result = (white_info if is_white else black_info).get("result", "")
+
+        bucket = openings.setdefault(opening_name, {
+            "opening": opening_name,
+            "eco": eco,
+            "games": 0,
+            "wins": 0,
+            "draws": 0,
+            "losses": 0,
+        })
+        bucket["games"] += 1
+        if player_result == "win":
+            bucket["wins"] += 1
+        elif player_result in {"agreed", "repetition", "stalemate", "insufficient", "50move", "timevsinsufficient"}:
+            bucket["draws"] += 1
+        else:
+            bucket["losses"] += 1
+
+    ranked = sorted(openings.values(), key=lambda x: x["games"], reverse=True)
+    return {
+        "username": username,
+        "games_analyzed": len(games),
+        "openings": ranked,
+    }
+
+
+@mcp.tool()
+def get_time_control_stats(username: str, limit: int = 20) -> dict:
+    """Break down a player's win/draw/loss record by time control and color."""
+    games = get_latest_games(username, limit=limit)
+    target = username.lower()
+    by_time_class: dict[str, dict] = {}
+    by_color = {
+        "white": {"games": 0, "wins": 0, "draws": 0, "losses": 0},
+        "black": {"games": 0, "wins": 0, "draws": 0, "losses": 0},
+    }
+
+    draw_results = {"agreed", "repetition", "stalemate", "insufficient", "50move", "timevsinsufficient"}
+
+    for g in games:
+        time_class = g.get("time_class", "unknown")
+        white_info = g.get("white", {})
+        black_info = g.get("black", {})
+        is_white = white_info.get("username", "").lower() == target
+        color = "white" if is_white else "black"
+        player_result = (white_info if is_white else black_info).get("result", "")
+
+        tc_bucket = by_time_class.setdefault(time_class, {"games": 0, "wins": 0, "draws": 0, "losses": 0})
+        for bucket in (tc_bucket, by_color[color]):
+            bucket["games"] += 1
+            if player_result == "win":
+                bucket["wins"] += 1
+            elif player_result in draw_results:
+                bucket["draws"] += 1
+            else:
+                bucket["losses"] += 1
+
+    return {
+        "username": username,
+        "games_analyzed": len(games),
+        "by_time_control": by_time_class,
+        "by_color": by_color,
+    }
+
+
 if __name__ == "__main__":
     transport = os.environ.get("MCP_TRANSPORT", "streamable-http")
     if transport == "stdio":

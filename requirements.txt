@@ -1,0 +1,4 @@
+mcp>=2.3.0
+python-chess>=1.999
+chess.com>=3.13.0
+requests>=2.34.0

@@ -5,6 +5,7 @@ import chess.pgn
 import requests
 from chessdotcom import Client, get_player_game_archives, get_player_games_by_month
 from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 
 STOCKFISH_API_URL = "https://stockfish.online/api/s/v2.php"
 Client.request_config["headers"]["User-Agent"] = "Chess-Analysis-MCP/1.0"
@@ -217,4 +218,10 @@ if __name__ == "__main__":
 
         host = os.environ.get("HOST", "0.0.0.0")
         port = int(os.environ.get("PORT", "8000"))
-        uvicorn.run(mcp.streamable_http_app(), host=host, port=port)
+        app = mcp.streamable_http_app(
+            transport_security=TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=["checkomato.onrender.com", "localhost:*", "127.0.0.1:*"],
+            ),
+        )
+        uvicorn.run(app, host=host, port=port)

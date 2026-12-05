@@ -7,6 +7,8 @@ import requests
 from chessdotcom import Client, get_player_game_archives, get_player_games_by_month
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import HTMLResponse
 
 STOCKFISH_API_URL = "https://stockfish.online/api/s/v2.php"
 Client.request_config["headers"]["User-Agent"] = "Chess-Analysis-MCP/1.0"
@@ -766,28 +768,18 @@ def analyze_endgame_conversion(
     }
 
 
-if __name__ == "__main__":
-    transport = os.environ.get("MCP_TRANSPORT", "streamable-http")
-    if transport == "stdio":
-        mcp.run(transport="stdio")
-    else:
-        import uvicorn
-        from starlette.requests import Request
-        from starlette.responses import HTMLResponse
+app = mcp.streamable_http_app(
+    stateless_http=True,
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=False,
+    ),
+)
 
-        host = os.environ.get("HOST", "0.0.0.0")
-        port = int(os.environ.get("PORT", "8000"))
-        app = mcp.streamable_http_app(
-            transport_security=TransportSecuritySettings(
-                enable_dns_rebinding_protection=True,
-                allowed_hosts=["checkomato.onrender.com", "localhost:*", "127.0.0.1:*"],
-            ),
-        )
 
-        async def home(request: Request) -> HTMLResponse:
-            base = str(request.base_url).rstrip("/")
-            mcp_url = f"{base}/mcp"
-            html = f"""<!DOCTYPE html>
+async def home(request: Request) -> HTMLResponse:
+    base = str(request.base_url).rstrip("/")
+    mcp_url = f"{base}/mcp"
+    html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -834,7 +826,19 @@ if __name__ == "__main__":
   </div>
 </body>
 </html>"""
-            return HTMLResponse(html)
+    return HTMLResponse(html)
 
-        app.add_route("/", home, methods=["GET"])
+
+app.add_route("/", home, methods=["GET"])
+
+
+if __name__ == "__main__":
+    transport = os.environ.get("MCP_TRANSPORT", "streamable-http")
+    if transport == "stdio":
+        mcp.run(transport="stdio")
+    else:
+        import uvicorn
+
+        host = os.environ.get("HOST", "0.0.0.0")
+        port = int(os.environ.get("PORT", "8000"))
         uvicorn.run(app, host=host, port=port)

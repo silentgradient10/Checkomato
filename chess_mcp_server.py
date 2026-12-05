@@ -772,6 +772,8 @@ if __name__ == "__main__":
         mcp.run(transport="stdio")
     else:
         import uvicorn
+        from starlette.requests import Request
+        from starlette.responses import HTMLResponse
 
         host = os.environ.get("HOST", "0.0.0.0")
         port = int(os.environ.get("PORT", "8000"))
@@ -781,4 +783,58 @@ if __name__ == "__main__":
                 allowed_hosts=["checkomato.onrender.com", "localhost:*", "127.0.0.1:*"],
             ),
         )
+
+        async def home(request: Request) -> HTMLResponse:
+            base = str(request.base_url).rstrip("/")
+            mcp_url = f"{base}/mcp"
+            html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Checkomato MCP Server</title>
+  <style>
+    body {{ font-family: system-ui, -apple-system, sans-serif; max-width: 820px; margin: 48px auto; padding: 0 20px; line-height: 1.6; color: #1f2937; background: #f9fafb; }}
+    h1 {{ margin-bottom: 6px; }}
+    .card {{ background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 20px; margin: 20px 0; }}
+    code {{ background: #f3f4f6; padding: 3px 7px; border-radius: 5px; font-size: 0.95em; }}
+    ul {{ padding-left: 20px; }}
+    li {{ margin: 6px 0; }}
+  </style>
+</head>
+<body>
+  <h1>Checkomato MCP Server</h1>
+  <p>A Model Context Protocol (MCP) server for analyzing Chess.com games, player habits, and positions using Stockfish.</p>
+
+  <div class="card">
+    <h2>MCP Endpoint</h2>
+    <p>Connect your MCP client (Streamable HTTP) to:</p>
+    <p><code>{mcp_url}</code></p>
+  </div>
+
+  <div class="card">
+    <h2>Included Tools</h2>
+    <ul>
+      <li><code>get_latest_games</code> &mdash; Fetch recent Chess.com games with PGN and final FEN.</li>
+      <li><code>search_games</code> &mdash; Filter games by color, result, opening, or time control.</li>
+      <li><code>analyze_position</code> &mdash; Evaluate any FEN position with Stockfish.</li>
+      <li><code>compare_moves</code> &mdash; Rank candidate moves from a FEN position.</li>
+      <li><code>analyze_game_in_depth</code> &mdash; Find inaccuracies, mistakes, and blunders in a PGN.</li>
+      <li><code>suggest_move_improvements</code> &mdash; Show improvable moves with best move and continuation.</li>
+      <li><code>find_critical_moments</code> &mdash; Pinpoint the biggest evaluation swings in a game.</li>
+      <li><code>find_missed_mates</code> &mdash; Flag forced mates that were missed.</li>
+      <li><code>analyze_endgame_conversion</code> &mdash; Evaluate endgame accuracy and conversion.</li>
+      <li><code>analyze_player_habits</code> &mdash; Summarize recurring mistakes by game phase.</li>
+      <li><code>get_opening_stats</code> &mdash; Win/draw/loss breakdown by opening and ECO.</li>
+      <li><code>get_time_control_stats</code> &mdash; Performance breakdown by time control and color.</li>
+      <li><code>get_rating_progression</code> &mdash; Track rating history, peaks, and net change.</li>
+      <li><code>get_time_management_stats</code> &mdash; Analyze clock usage and time-trouble losses.</li>
+      <li><code>get_accuracy_summary</code> &mdash; Summarize Chess.com accuracy scores.</li>
+    </ul>
+  </div>
+</body>
+</html>"""
+            return HTMLResponse(html)
+
+        app.add_route("/", home, methods=["GET"])
         uvicorn.run(app, host=host, port=port)
